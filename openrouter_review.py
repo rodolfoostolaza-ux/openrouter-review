@@ -19,8 +19,11 @@ import argparse
 import json
 import os
 import re
+import shutil
 import socket
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -32,12 +35,17 @@ import urllib.request
 # ACTUALIZADO 2026-09-30: qwen3-coder:free y gpt-oss-120b:free ya no estan en el catalogo;
 # semilla = :free vivos con salida maxima >= MIN_COMPLETION (verificado contra /api/v1/models).
 FREE_MODELS = [
+    "nvidia/nemotron-3.5-super-vl:free",        # medido 6-dic-2026: 3/3 bugs, ~60 s; ctx 1M, salida 131K
     "nvidia/nemotron-3-ultra-550b-a55b:free",   # 550B MoE (55B act), ctx 1M, salida max 65K
-    "nvidia/nemotron-3-super-120b-a12b:free",   # 120B MoE (12B act), ctx 262K, salida max 235K
     "qwen/qwen3.8-27b:free",                    # 27B, ctx 262K, salida max 235K
     "nvidia/nemotron-3.5-lightning:free",       # ctx 1M, salida max 65K
     "google/gemma-4-31b-it:free",               # ctx 262K, salida max 32K
 ]
+# Medidos con bugs sembrados (6-dic-2026, bench de NVIDIA): van PRIMERO en la escalera gratis
+# si estan en el catalogo, aunque la heuristica los excluya o los ponga abajo. super-vl cae en
+# el marcador "-vl" y pesa menos que ultra, pero acierta igual (3/3 y el bug escondido) y
+# tarda ~60 s contra ~80 s de ultra.
+MEASURED_FIRST = ["nvidia/nemotron-3.5-super-vl:free"]
 PAID_MODELS = [
     "deepseek/deepseek-v4-flash",   # $0.079/M in, $0.157/M out (2026-09-30), 1M ctx, salida max 384K
     "qwen/qwen3-235b-a22b-2507",    # $0.0875/M in, $0.35/M out (2026-09-30), 262K ctx
@@ -65,7 +73,14 @@ GEMINI_URL_TMPL = "https://generativelanguage.googleapis.com/v1beta/models/{mode
 # 2026-09-13: se quitó `cerebras:gemma-4-31b`. Cerebras retiró el modelo (404 model_not_found desde
 # el 10-sep) y lo que queda allá (qwen-3.8-27b) gasta saldo prepagado y no está validado como revisor.
 # Decisión de Rodolfo: escalera gratis. El soporte `cerebras:` se deja en resolve_provider por si vuelve.
-DEDICATED_FREE = ["gemini:gemini-3.7-flash", "gemini:gemini-3.6-flash"]
+# 2026-12-05: `agy:` (Antigravity CLI con la cuenta de Google del usuario, cuota SEMANAL de
+# Google AI Plus) va PRIMERO. Ganó la prueba de bugs sembrados (3/3 x3 y el bug sin pista 2/2)
+# con respuestas limpias. No usa llave: corre el binario local. Si no está instalado o la cuota
+# se acabó, la escalera sigue a la API de Gemini como antes.
+DEDICATED_FREE = ["agy:gemini-4-hydrogen-medium", "gemini:gemini-3.7-flash", "gemini:gemini-3.6-flash"]
+AGY_EXE = (os.environ.get("AGY_EXE") or shutil.which("agy")
+           or os.path.join(os.environ.get("LOCALAPPDATA", ""), "agy", "bin", "agy.exe"))
+AGY_TIMEOUT_S = 300
 # RPM: intervalo minimo entre llamadas al MISMO proveedor gratis, respetado ENTRE
 # invocaciones via archivo de estado. Cerebras free = 5 req/min -> 12s; Gemini flash free
 # ~15 rpm -> 4.5s con margen. "No me cobren" (Rodolfo): quedarse dentro del free tier.
@@ -170,7 +185,45 @@ def resolve_provider(model_id):
         return "gemini", model_id.split(":", 1)[1], "GEMINI_API_KEY"
     if model_id.startswith("anthropic:"):
         return "anthropic", model_id.split(":", 1)[1], "CLAUDE_CREDITS_API_KEY"
+    if model_id.startswith("agy:"):
+        return "agy", model_id.split(":", 1)[1], None   # CLI local con login de Google, sin llave
     return "openrouter", model_id, "OPENROUTER_API_KEY"
+
+
+def agy_disponible():
+    return bool(AGY_EXE) and os.path.isfile(AGY_EXE)
+
+
+def _call_agy(prompt, model, mode):
+    """Antigravity CLI en modo sin interfaz. El texto va por stdin en stream-json (por argv
+    Windows topa en ~32K caracteres). Va cerrado: --mode plan + --sandbox y en una carpeta vacía,
+    porque por default el modo -p arranca con permiso 'always-proceed' y trae herramientas para
+    correr comandos y escribir archivos. Cuota agotada o cualquier error -> excepción, y la
+    escalera salta al siguiente peldaño."""
+    msg = json.dumps({"event": "user",
+                      "message": {"content": SYSTEM_PROMPTS[mode] + "\n\n" + prompt}})
+    with tempfile.TemporaryDirectory(prefix="agy_review_") as vacio:
+        r = subprocess.run(
+            [AGY_EXE, "--input-format", "stream-json", "--output-format", "stream-json",
+             "--mode", "plan", "--sandbox", "--model", model, "-p="],
+            input=msg + "\n", capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=AGY_TIMEOUT_S, cwd=vacio)
+    result = None
+    for linea in r.stdout.splitlines():
+        try:
+            ev = json.loads(linea)
+        except ValueError:
+            continue
+        if isinstance(ev, dict) and ev.get("event") == "result":
+            result = ev.get("result") or {}
+    if not result:
+        raise RuntimeError(f"agy sin resultado (exit {r.returncode}): {r.stderr.strip()[-200:]}")
+    if result.get("status") != "SUCCESS":
+        raise RuntimeError(f"agy: {result.get('error') or result.get('finished_reason') or 'error'}")
+    content = result.get("response") or ""
+    if not content.strip():
+        raise RuntimeError("respuesta vacia")
+    return content
 
 
 def anthropic_key(path=ANTHROPIC_KEYS_FILE):
@@ -228,6 +281,8 @@ def call_model(prompt, model, mode):
     """Despacha la llamada al proveedor que corresponda al id del modelo. La key se lee del
     entorno (nunca se hardcodea: este script es publico). Respeta el RPM del proveedor."""
     provider, api_id, key_env = resolve_provider(model)
+    if provider == "agy":
+        return _call_agy(prompt, api_id, mode)
     key = anthropic_key() if provider == "anthropic" else os.environ.get(key_env)
     if not key:
         donde = "entorno ni archivo de llaves" if provider == "anthropic" else "entorno"
@@ -481,7 +536,10 @@ def rank_free_models(catalog):
         size_tier = 0 if total >= SMALL_PARAMS_B else 1   # modelitos al fondo de la escalera
         cands.append((size_tier, rank, -total, -ctx, mid))
     cands.sort()
-    return [mid for _t, _r, _c, _x, mid in cands[:MAX_FREE_LADDER]]
+    vivos = {m.get("id") for m in data if isinstance(m, dict)}
+    primero = [mid for mid in MEASURED_FIRST if mid in vivos]
+    resto = [mid for _t, _r, _c, _x, mid in cands if mid not in primero]
+    return (primero + resto)[:MAX_FREE_LADDER]
 
 
 def load_free_models(api_key):
@@ -714,6 +772,8 @@ def model_family(model_id):
     y separaria qwen3-coder de qwen3-235b siendo la misma base. Un consenso real exige DOS
     familias distintas para que, cuando uno alucine, el otro lo cache de verdad."""
     provider, api_id, _ = resolve_provider(model_id)
+    if provider == "agy":
+        return "gemini"   # agy corre modelos Gemini: mismos puntos ciegos que la API de Gemini
     if provider != "openrouter":
         return provider
     return api_id.split("/", 1)[0].strip().lower()
@@ -801,10 +861,16 @@ def main():
         # que tengan su key en el entorno. Luego la alberca :free de OpenRouter (auto-refrescada).
         dedicated = []
         for m in DEDICATED_FREE:
-            if os.environ.get(resolve_provider(m)[2]):
+            key_env = resolve_provider(m)[2]
+            if key_env is None:
+                if agy_disponible():
+                    dedicated.append(m)
+                else:
+                    log(f"omito {m}: no encuentro agy ({AGY_EXE})")
+            elif os.environ.get(key_env):
                 dedicated.append(m)
             else:
-                log(f"omito {m}: falta {resolve_provider(m)[2]} en el entorno")
+                log(f"omito {m}: falta {key_env} en el entorno")
         free_models = dedicated + load_free_models(api_key)
     # Saca de la escalera los modelos en cuarentena vigente (fallaron feo hace poco).
     quarantine = _load_quarantine()

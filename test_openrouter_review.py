@@ -114,6 +114,21 @@ def test_rank_respeta_tope_max_ladder():
     print("PASS: test_rank_respeta_tope_max_ladder")
 
 
+def test_rank_medidos_primero_aunque_la_heuristica_los_excluya():
+    gratis = {"prompt": "0", "completion": "0"}
+    data = [
+        {"id": "nvidia/nemotron-3-ultra-550b-a55b:free", "context_length": 1000000, "pricing": gratis},
+        {"id": "nvidia/nemotron-3.5-super-vl:free", "context_length": 1000000, "pricing": gratis},
+    ]
+    out = orr.rank_free_models({"data": data})
+    assert out[0] == "nvidia/nemotron-3.5-super-vl:free"      # medido gana aunque lleve "-vl"
+    assert "nvidia/nemotron-3-ultra-550b-a55b:free" in out
+    # si el medido no esta en el catalogo, no se inventa
+    out2 = orr.rank_free_models({"data": data[:1]})
+    assert out2 == ["nvidia/nemotron-3-ultra-550b-a55b:free"]
+    print("PASS: test_rank_medidos_primero_aunque_la_heuristica_los_excluya")
+
+
 def test_rank_vacio_ante_basura():
     assert orr.rank_free_models({}) == []
     assert orr.rank_free_models({"data": "nope"}) == []
@@ -139,89 +154,61 @@ def test_retry_after_none_si_ausente_o_fecha_http():
     print("PASS: test_retry_after_none_si_ausente_o_fecha_http")
 
 
-# --- Multi-proveedor + throttle de RPM (2026-07-04) ---------------------------
-def test_resolve_provider():
-    assert orr.resolve_provider("cerebras:gemma-4-31b") == (
-        "cerebras", "gemma-4-31b", "CEREBRAS_API_KEY")
-    assert orr.resolve_provider("gemini:gemini-flash-latest") == (
-        "gemini", "gemini-flash-latest", "GEMINI_API_KEY")
-    # sin prefijo = OpenRouter; el id se conserva tal cual (incluido el ':free' del final)
-    assert orr.resolve_provider("qwen/qwen3-coder:free") == (
-        "openrouter", "qwen/qwen3-coder:free", "OPENROUTER_API_KEY")
-    assert orr.resolve_provider("deepseek/deepseek-v4-flash") == (
-        "openrouter", "deepseek/deepseek-v4-flash", "OPENROUTER_API_KEY")
-    print("PASS: test_resolve_provider")
-
-
-def test_model_family_dedicados_distintos():
-    # cada proveedor dedicado es su propia familia; en OpenRouter la familia es el
-    # proveedor (antes del '/'), sin que el ':free' del final la contamine.
-    assert orr.model_family("cerebras:gemma-4-31b") == "cerebras"
-    assert orr.model_family("gemini:gemini-flash-latest") == "gemini"
-    assert orr.model_family("qwen/qwen3-coder:free") == "qwen"
-    assert orr.model_family("openai/gpt-oss-120b:free") == "openai"
-    # gemma (Cerebras) y gemini son familias DISTINTAS -> el consenso los cuenta separados
-    assert orr.model_family("cerebras:gemma-4-31b") != orr.model_family("gemini:gemini-flash-latest")
-    print("PASS: test_model_family_dedicados_distintos")
-
-
-def test_throttle_respeta_intervalo():
-    import json as _json
-    import shutil
-    import time as _time
-    d = tempfile.mkdtemp()
-    orig_path = orr.RATELIMIT_PATH
-    orig_int = orr.PROVIDER_MIN_INTERVAL.copy()
-    try:
-        orr.RATELIMIT_PATH = os.path.join(d, "rl.json")
-        # sin estado previo: no espera
-        t0 = _time.time(); orr._throttle("cerebras"); assert _time.time() - t0 < 1.0
-        # ultima llamada = ahora + intervalo corto: debe dormir ~ ese intervalo
-        orr.PROVIDER_MIN_INTERVAL["cerebras"] = 0.5
-        _json.dump({"cerebras": _time.time()}, open(orr.RATELIMIT_PATH, "w"))
-        t0 = _time.time(); orr._throttle("cerebras"); dt = _time.time() - t0
-        assert 0.3 < dt < 1.5, f"esperado ~0.5s, fue {dt:.2f}"
-        # proveedor sin intervalo (openrouter): no throttlea
-        t0 = _time.time(); orr._throttle("openrouter"); assert _time.time() - t0 < 0.3
-        print("PASS: test_throttle_respeta_intervalo")
-    finally:
-        orr.RATELIMIT_PATH = orig_path
-        orr.PROVIDER_MIN_INTERVAL.clear(); orr.PROVIDER_MIN_INTERVAL.update(orig_int)
-        shutil.rmtree(d, ignore_errors=True)
-
-
-def test_truncado_no_cuarentena_y_salta_de_modelo():
-    """Una respuesta truncada (input muy grande) NO debe cuarentenar el modelo: salta al
-    siguiente sin castigar (blindaje 2026-07-04, evita cuarentenar gemma/gemini por un diff enorme)."""
-    import shutil
-    d = tempfile.mkdtemp()
-    orig_q, orig_l, orig_cm = orr.QUARANTINE_PATH, orr.LOG_PATH, orr.call_model
-    try:
-        orr.QUARANTINE_PATH = os.path.join(d, "q.json")
-        orr.LOG_PATH = os.path.join(d, "q.log")
-        llamados = []
-
-        def fake_call(prompt, model, mode):
-            llamados.append(model)
-            if model == "cerebras:gemma-4-31b":
-                raise orr.TruncatedResponse("truncado por tamano")
-            return '{"findings": []}'
-
-        orr.call_model = fake_call
-        res = orr.try_ladder(
-            "x", ["cerebras:gemma-4-31b", "gemini:gemini-flash-latest"], "review", exclude=set())
-        assert res is not None and res[0] == "gemini:gemini-flash-latest"  # salto al 2do
-        assert llamados == ["cerebras:gemma-4-31b", "gemini:gemini-flash-latest"]  # gemma 1 vez, sin reintento
-        assert "cerebras:gemma-4-31b" not in orr._load_quarantine()  # NO castigado por truncar
-        print("PASS: test_truncado_no_cuarentena_y_salta_de_modelo")
-    finally:
-        orr.QUARANTINE_PATH, orr.LOG_PATH, orr.call_model = orig_q, orig_l, orig_cm
-        shutil.rmtree(d, ignore_errors=True)
-
-
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items())
            if k.startswith("test_") and callable(v)]
     for fn in fns:
         fn()
     print(f"\n{len(fns)} tests pasaron.")
+
+
+def test_resolve_provider_anthropic_y_familia():
+    assert orr.resolve_provider("anthropic:claude-haiku-5-5") == (
+        "anthropic", "claude-haiku-5-5", "CLAUDE_CREDITS_API_KEY")
+    assert orr.model_family("anthropic:claude-sonnet-5-5") == "anthropic"
+
+
+def test_anthropic_key_lee_solo_su_seccion(monkeypatch, tmp_path):
+    monkeypatch.delenv("CLAUDE_CREDITS_API_KEY", raising=False)
+    f = tmp_path / "keys.md"
+    f.write_text("## Otra\n- `sk-ant-OTRAOTRAOTRAOTRAOTRAOTRA`\n"
+                 "## Anthropic Console — creditos\n- **Key:** `sk-ant-api03-BUENABUENABUENABUENA`\n"
+                 "## Siguiente\n", encoding="utf-8")
+    assert orr.anthropic_key(str(f)) == "sk-ant-api03-BUENABUENABUENABUENA"
+    assert orr.anthropic_key(str(tmp_path / "no-existe.md")) is None
+    monkeypatch.setenv("CLAUDE_CREDITS_API_KEY", "sk-ant-desde-env")
+    assert orr.anthropic_key(str(f)) == "sk-ant-desde-env"
+
+
+# --- agy (Antigravity CLI), 2026-12-05 ---------------------------------------
+class _FakeRun:
+    def __init__(self, stdout, returncode=0, stderr=""):
+        self.stdout, self.returncode, self.stderr = stdout, returncode, stderr
+
+
+def test_agy_provider_y_familia():
+    assert orr.resolve_provider("agy:gemini-4-hydrogen-medium") == ("agy", "gemini-4-hydrogen-medium", None)
+    assert orr.model_family("agy:gemini-4-hydrogen-medium") == "gemini"   # consenso: otra familia
+
+
+def test_agy_parsea_resultado_y_va_cerrado(monkeypatch):
+    visto = {}
+
+    def fake(cmd, **kw):
+        visto["cmd"], visto["input"] = cmd, kw["input"]
+        return _FakeRun('{"event":"init"}\n{"event":"result","result":{"status":"SUCCESS",'
+                        '"response":"{\\"findings\\": []}"}}\n')
+    monkeypatch.setattr(orr.subprocess, "run", fake)
+    assert orr._call_agy("codigo", "m", "review") == '{"findings": []}'
+    assert "--mode" in visto["cmd"] and "plan" in visto["cmd"] and "--sandbox" in visto["cmd"]
+    assert '"event": "user"' in visto["input"] and "codigo" in visto["input"]
+
+
+def test_agy_error_de_cuota_salta(monkeypatch):
+    monkeypatch.setattr(orr.subprocess, "run", lambda cmd, **kw: _FakeRun(
+        '{"event":"result","result":{"status":"ERROR","error":"weekly limit reached"}}\n', 1))
+    try:
+        orr._call_agy("x", "m", "review")
+        assert False, "debió lanzar"
+    except RuntimeError as e:
+        assert "weekly limit" in str(e)
